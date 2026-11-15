@@ -639,6 +639,37 @@ testIfDocker(
   120_000,
 );
 
+testIfDocker(
+  "a file over the selection ceiling is scored from its preview and reported as a limit",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "devgrep-large-file-"));
+    try {
+      await writeFile(join(root, "big.txt"), "line of source\n".repeat(90_000));
+      await writeFile(join(root, "small.txt"), "small source\n");
+      const result = await retrieve(
+        { root, query, signal: new AbortController().signal },
+        {
+          get requests() {
+            return 0;
+          },
+          async evaluate(request) {
+            return Object.fromEntries(Object.keys(request.questions).map((id) => [id, 0.9]));
+          },
+        },
+      );
+      expect(result.status).toBe("incomplete");
+      expect(result.issues.find((issue) => issue.kind === "resource_limit")?.count).toBe(1);
+      expect(result.files.map((file) => file.path).sort()).toEqual(["big.txt", "small.txt"]);
+      expect(result.files.find((file) => file.path === "big.txt")?.excerpts).toEqual([]);
+      expect(
+        result.files.find((file) => file.path === "small.txt")?.excerpts.length,
+      ).toBeGreaterThan(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  120_000,
+);
 for (const fault of ["split-once", "split-exhausted", "rate-limit"] as const) {
   testIfDocker(
     `navigation ${fault} reports the correct completion status`,

@@ -22,6 +22,21 @@ export type FilesystemIssue = {
 type Excluded = { status: "excluded"; reason: string };
 type Issue = { status: "issue"; issue: FilesystemIssue };
 export type SnapshotResult = { status: "ok"; snapshot: Snapshot } | Excluded | Issue;
+/** Guarded metadata of a file when its content hash was verified. `settled` says it may vouch for the file later. */
+export type FileState = Readonly<{
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  settled: boolean;
+}>;
+export type VerifyResult =
+  | { status: "fresh"; state: FileState; reread: boolean }
+  | { status: "stale" }
+  | Excluded
+  | Issue;
+export type ConfirmResult = { status: "confirmed" } | { status: "unconfirmed" };
 export type DirectoryEntry = { path: string; kind: "file" | "directory"; bytes?: number };
 export type DirectoryPage = {
   entries: DirectoryEntry[];
@@ -82,7 +97,17 @@ export type FilesystemOptions = {
   signal?: AbortSignal;
 };
 
-type Scope = { directory: string; git?: Ignore; search?: Ignore };
+/** The ignore rules in effect at one directory, and the rule files (or their absence) they were read from. */
+type Scope = {
+  directory: string;
+  git?: Ignore;
+  search?: Ignore;
+  watched: Array<{ absolute: string; stat?: BigIntStats }>;
+  /** Whether this directory was a repository boundary, which resets the git rules above it. Not set at the root. */
+  boundary?: boolean;
+};
+/** The state of a walk from the root: the directory reached so far and the rules above and at it. */
+type Walk = { directory: string; scopes: Scope[] };
 type Eligible = {
   status: "eligible";
   path: string;
@@ -90,8 +115,9 @@ type Eligible = {
   stat: BigIntStats;
   ancestors: Array<{ path: string; stat: BigIntStats }>;
 };
-type Eligibility = Eligible | Excluded | Issue;
-type Cursor = { directory: string; handle: Dir; identity: Eligible };
+type Admitted = Eligible & { scopes: Scope[] };
+type Eligibility = Admitted | Excluded | Issue;
+type Cursor = { directory: string; handle: Dir; identity: Eligible; walk: Walk };
 const excluded = (reason: string): Excluded => ({ status: "excluded", reason });
 const issue = (kind: FilesystemIssue["kind"], path: string): Issue => ({
   status: "issue",
@@ -104,6 +130,18 @@ function same(a: BigIntStats, b: BigIntStats) {
     a.size === b.size &&
     a.mtimeNs === b.mtimeNs &&
     a.ctimeNs === b.ctimeNs
+  );
+}
+/** A file modified more recently than this before it was read cannot certify its own metadata. */
+const metadataSettleMs = 2000;
+const maxVerifiedStates = 100_000;
+function sameState(state: FileState, stat: BigIntStats) {
+  return (
+    state.dev === stat.dev &&
+    state.ino === stat.ino &&
+    state.size === stat.size &&
+    state.mtimeNs === stat.mtimeNs &&
+    state.ctimeNs === stat.ctimeNs
   );
 }
 function within(root: string, path: string) {
@@ -228,13 +266,14 @@ export async function createFilesystem(options: FilesystemOptions) {
   }
   // Search-local reuse; eviction only requires reparsing, never changes eligibility.
   const ruleCache = new Map<string, { stat: BigIntStats; rules: Ignore }>();
-  async function ruleFile(directory: string, name: string): Promise<Ignore | Issue | undefined> {
+  type RuleFile = { rules?: Ignore; stat?: BigIntStats };
+  async function ruleFile(directory: string, name: string): Promise<RuleFile | Issue> {
     const absolute = join(directory, name);
     try {
       const stat = await lstat(absolute, { bigint: true });
       if (!stat.isFile() || stat.isSymbolicLink()) {
         ruleCache.delete(absolute);
-        return undefined;
+        return {};
       }
       const cached = ruleCache.get(absolute);
       if (cached && same(cached.stat, stat)) {
@@ -250,7 +289,7 @@ export async function createFilesystem(options: FilesystemOptions) {
           return issue("changed", relative(root, absolute));
         ruleCache.delete(absolute);
         ruleCache.set(absolute, cached);
-        return cached.rules;
+        return { rules: cached.rules, stat };
       }
       const bytes = await readBytes(
         { status: "eligible", path: relative(root, absolute), absolute, stat, ancestors: [] },
@@ -262,17 +301,120 @@ export async function createFilesystem(options: FilesystemOptions) {
         ruleCache.delete(absolute);
         ruleCache.set(absolute, { stat, rules });
         if (ruleCache.size > 64) ruleCache.delete(ruleCache.keys().next().value!);
-        return rules;
+        return { rules, stat };
       } catch {
         return issue("unreadable", relative(root, absolute));
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         ruleCache.delete(absolute);
-        return undefined;
+        return {};
       }
       return issue(errorKind(error), relative(root, absolute));
     }
+  }
+  /** Whether a directory is the root of a nested repository: a `.git` that is a directory or a file. */
+  async function isBoundary(directory: string) {
+    try {
+      const git = await lstat(join(directory, ".git"));
+      return git.isDirectory() || git.isFile();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return false;
+    }
+  }
+  /** Adds the rules in effect at the walk's directory; a nested repository drops the git rules above it. */
+  async function enterDirectory(walk: Walk, path: string): Promise<Issue | undefined> {
+    if (policy.noIgnore) return;
+    const directory = walk.directory;
+    let boundary: boolean | undefined;
+    if (directory !== root) {
+      try {
+        boundary = await isBoundary(directory);
+      } catch (error) {
+        return issue(errorKind(error), path);
+      }
+      if (boundary) for (const scope of walk.scopes) delete scope.git;
+    }
+    const git = await ruleFile(directory, ".gitignore");
+    if ("status" in git) return git;
+    const search = await ruleFile(directory, ".ignore");
+    if ("status" in search) return search;
+    walk.scopes.push({
+      directory,
+      git: git.rules,
+      search: search.rules,
+      watched: [
+        { absolute: join(directory, ".gitignore"), stat: git.stat },
+        { absolute: join(directory, ".ignore"), stat: search.stat },
+      ],
+      boundary,
+    });
+  }
+  /**
+   * Whether the rule files a walk read still look the way they did (or are still absent), and whether each
+   * directory is still, or still is not, a repository boundary. Only that decision matters for inherited
+   * rules, so a different kind of `.git`, or changes inside one, do not count.
+   */
+  async function rulesStable(walk: Walk) {
+    for (const scope of walk.scopes) {
+      if (scope.boundary !== undefined) {
+        try {
+          if ((await isBoundary(scope.directory)) !== scope.boundary) return false;
+        } catch {
+          return false;
+        }
+      }
+      for (const { absolute, stat } of scope.watched) {
+        try {
+          const current = await lstat(absolute, { bigint: true });
+          const file = current.isFile() && !current.isSymbolicLink();
+          if (file ? !stat || !same(stat, current) : stat !== undefined) return false;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT" || stat !== undefined)
+            return false;
+        }
+      }
+    }
+    return true;
+  }
+  /**
+   * One child's own checks, given the rules established for its directory. Throws on I/O errors.
+   * The name policy and the lstat come first; ignore rules are applied in order, nearest last.
+   */
+  async function admitChild(
+    walk: Walk,
+    name: string,
+    rootRelative: string,
+  ): Promise<Excluded | { status: "ok"; absolute: string; stat: BigIntStats }> {
+    const absolute = join(walk.directory, name);
+    if (hardExcluded(absolute)) return excluded("protected");
+    if (!policy.hidden && name.startsWith(".")) return excluded("hidden");
+    if (!policy.includeSensitive && isSensitive(name)) return excluded("sensitive_name");
+    const stat = await lstat(absolute, { bigint: true });
+    if (stat.isSymbolicLink()) return excluded("symlink");
+    if (!stat.isDirectory() && !stat.isFile()) return excluded("special_file");
+    if (
+      stat.isDirectory() &&
+      !policy.includeDependencies &&
+      filesystemDefaults.dependencyDirectories.includes(name)
+    )
+      return excluded("dependency");
+    let ignored = false;
+    for (const scope of walk.scopes) {
+      const candidate =
+        relative(scope.directory, absolute).split(sep).join("/") + (stat.isDirectory() ? "/" : "");
+      for (const matcher of [scope.git, scope.search]) {
+        if (!matcher) continue;
+        const result = matcher.test(candidate);
+        if (result.ignored) ignored = true;
+        else if (result.unignored) ignored = false;
+      }
+    }
+    if (ignored) return excluded("ignored");
+    if (excludeRules?.ignores(rootRelative + (stat.isDirectory() ? "/" : "")))
+      return excluded("exclude_pattern");
+    return { status: "ok", absolute, stat };
   }
   async function eligibility(input: string, allowMissing = false): Promise<Eligibility> {
     const named = pathName(input);
@@ -281,9 +423,8 @@ export async function createFilesystem(options: FilesystemOptions) {
     if (interruption) return interruption;
     if (hardExcluded(named.absolute)) return excluded("protected");
     const components = named.path ? named.path.split("/") : [];
-    const scopes: Scope[] = [];
+    const walk: Walk = { directory: root, scopes: [] };
     const ancestors: Eligible["ancestors"] = [];
-    let directory = root;
     try {
       const currentRoot = await lstat(root, { bigint: true });
       if (
@@ -292,60 +433,29 @@ export async function createFilesystem(options: FilesystemOptions) {
         currentRoot.dev !== rootStat.dev
       )
         return issue("changed", named.path);
-      if (!components.length) return { status: "eligible", ...named, stat: currentRoot, ancestors };
+      if (!components.length)
+        return { status: "eligible", ...named, stat: currentRoot, ancestors, scopes: walk.scopes };
       ancestors.push({ path: root, stat: currentRoot });
       for (let index = 0; index < components.length; index++) {
-        if (!policy.noIgnore) {
-          if (directory !== root) {
-            try {
-              const git = await lstat(join(directory, ".git"));
-              if (git.isDirectory() || git.isFile()) for (const scope of scopes) delete scope.git;
-            } catch (error) {
-              if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-                return issue(errorKind(error), named.path);
-            }
-          }
-          const git = await ruleFile(directory, ".gitignore");
-          if (git && "status" in git) return git;
-          const search = await ruleFile(directory, ".ignore");
-          if (search && "status" in search) return search;
-          scopes.push({ directory, git, search });
-        }
-        const name = components[index]!;
-        const absolute = join(directory, name);
-        if (hardExcluded(absolute)) return excluded("protected");
-        if (!policy.hidden && name.startsWith(".")) return excluded("hidden");
-        if (!policy.includeSensitive && isSensitive(name)) return excluded("sensitive_name");
-        const stat = await lstat(absolute, { bigint: true });
-        if (stat.isSymbolicLink()) return excluded("symlink");
-        if (!stat.isDirectory() && !stat.isFile()) return excluded("special_file");
-        if (
-          stat.isDirectory() &&
-          !policy.includeDependencies &&
-          filesystemDefaults.dependencyDirectories.includes(name)
-        )
-          return excluded("dependency");
-        let ignored = false;
-        for (const scope of scopes) {
-          const candidate =
-            relative(scope.directory, absolute).split(sep).join("/") +
-            (stat.isDirectory() ? "/" : "");
-          for (const matcher of [scope.git, scope.search]) {
-            if (!matcher) continue;
-            const result = matcher.test(candidate);
-            if (result.ignored) ignored = true;
-            else if (result.unignored) ignored = false;
-          }
-        }
-        if (ignored) return excluded("ignored");
-        const rootRelative = components.slice(0, index + 1).join("/");
-        if (excludeRules?.ignores(rootRelative + (stat.isDirectory() ? "/" : "")))
-          return excluded("exclude_pattern");
+        const rules = await enterDirectory(walk, named.path);
+        if (rules) return rules;
+        const admitted = await admitChild(
+          walk,
+          components[index]!,
+          components.slice(0, index + 1).join("/"),
+        );
+        if (admitted.status !== "ok") return admitted;
         if (index === components.length - 1)
-          return { status: "eligible", ...named, stat, ancestors };
-        if (!stat.isDirectory()) return excluded("not_directory");
-        ancestors.push({ path: absolute, stat });
-        directory = absolute;
+          return {
+            status: "eligible",
+            ...named,
+            stat: admitted.stat,
+            ancestors,
+            scopes: walk.scopes,
+          };
+        if (!admitted.stat.isDirectory()) return excluded("not_directory");
+        ancestors.push({ path: admitted.absolute, stat: admitted.stat });
+        walk.directory = admitted.absolute;
       }
       return excluded("outside_root");
     } catch (error) {
@@ -359,10 +469,32 @@ export async function createFilesystem(options: FilesystemOptions) {
     if (result.status !== "eligible") return result;
     return result.stat.isFile() ? { status: "file" as const } : excluded("not_file");
   }
-  async function readSnapshot(path: string): Promise<SnapshotResult> {
-    const admitted = await eligibility(path);
-    if (admitted.status !== "eligible") return admitted;
-    if (!admitted.stat.isFile()) return excluded("not_file");
+  // Search-local record of the last content hash verified for a path and the guarded metadata it was
+  // verified against. Only a hash and a few numbers are kept, never content. Eviction costs a reread.
+  const verifiedStates = new Map<string, { contentHash: string; state: FileState }>();
+  function remember(path: string, contentHash: string, stat: BigIntStats, startedAt: number) {
+    const latest = Number((stat.mtimeNs > stat.ctimeNs ? stat.mtimeNs : stat.ctimeNs) / 1_000_000n);
+    const state: FileState = Object.freeze({
+      dev: stat.dev,
+      ino: stat.ino,
+      size: stat.size,
+      mtimeNs: stat.mtimeNs,
+      ctimeNs: stat.ctimeNs,
+      // Timestamps are coarse and a file can change twice within one tick, so a file touched shortly
+      // before it was read cannot vouch for itself. A zero inode means the platform gave no identity.
+      settled: stat.ino !== 0n && startedAt - latest >= metadataSettleMs,
+    });
+    verifiedStates.delete(path);
+    verifiedStates.set(path, { contentHash, state });
+    if (verifiedStates.size > maxVerifiedStates)
+      verifiedStates.delete(verifiedStates.keys().next().value!);
+    return state;
+  }
+  async function readEligible(
+    admitted: Eligible,
+    path: string,
+    startedAt: number,
+  ): Promise<{ status: "ok"; snapshot: Snapshot; state: FileState } | Excluded | Issue> {
     const read = await readBytes(admitted, limits.maxFileBytes);
     if (read.status !== "ok") return read;
     const current = await eligibility(path);
@@ -378,14 +510,55 @@ export async function createFilesystem(options: FilesystemOptions) {
     }
     if (!policy.includeSensitive && /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/.test(source))
       return excluded("private_key");
+    const contentHash = createHash("sha256").update(read.bytes).digest("hex");
     return {
       status: "ok",
-      snapshot: Object.freeze({
-        path: admitted.path,
-        source,
-        contentHash: createHash("sha256").update(read.bytes).digest("hex"),
-      }),
+      snapshot: Object.freeze({ path: admitted.path, source, contentHash }),
+      state: remember(admitted.path, contentHash, current.stat, startedAt),
     };
+  }
+  async function readSnapshot(path: string): Promise<SnapshotResult> {
+    const startedAt = Date.now();
+    const admitted = await eligibility(path);
+    if (admitted.status !== "eligible") return admitted;
+    if (!admitted.stat.isFile()) return excluded("not_file");
+    const result = await readEligible(admitted, path, startedAt);
+    return result.status === "ok" ? { status: "ok", snapshot: result.snapshot } : result;
+  }
+  /**
+   * Compares a file with a content hash recorded earlier. Eligibility is always rechecked; the content
+   * is reread unless guarded metadata still matches a state already verified against this same hash.
+   * A content change that preserves every compared field (identity, size, both timestamps) can go
+   * unseen: this is a shortcut for rechecks, not a guarantee.
+   */
+  async function verify(path: string, expectedHash: string): Promise<VerifyResult> {
+    const startedAt = Date.now();
+    const admitted = await eligibility(path);
+    if (admitted.status !== "eligible") return admitted;
+    if (!admitted.stat.isFile()) return excluded("not_file");
+    const known = verifiedStates.get(admitted.path);
+    if (
+      known?.contentHash === expectedHash &&
+      known.state.settled &&
+      sameState(known.state, admitted.stat)
+    )
+      return { status: "fresh", state: known.state, reread: false };
+    const result = await readEligible(admitted, path, startedAt);
+    if (result.status !== "ok") return result;
+    // The recorded hash, not whatever the file holds now, decides freshness.
+    return result.snapshot.contentHash === expectedHash
+      ? { status: "fresh", state: result.state, reread: true }
+      : { status: "stale" };
+  }
+  /** Cheap final check that a verified state still describes the file, with eligibility rechecked. */
+  async function confirm(path: string, state: FileState): Promise<ConfirmResult> {
+    if (!state.settled) return { status: "unconfirmed" };
+    const admitted = await eligibility(path);
+    return admitted.status === "eligible" &&
+      admitted.stat.isFile() &&
+      sameState(state, admitted.stat)
+      ? { status: "confirmed" }
+      : { status: "unconfirmed" };
   }
   async function discard(token: string) {
     const cursor = cursors.get(token);
@@ -410,12 +583,17 @@ export async function createFilesystem(options: FilesystemOptions) {
           return { entries, excluded, issues };
         if (cursors.size + openingDirectories >= limits.maxOpenDirectories)
           return { entries, excluded, issues: [issue("resource_limit", named.path).issue] };
+        // The rules above and at this directory are read once; each child then gets only its own checks.
+        const walk: Walk = { directory: admitted.absolute, scopes: admitted.scopes };
+        const rules = await enterDirectory(walk, named.path);
+        if (rules) return { entries, excluded, issues: [rules.issue] };
         openingDirectories++;
         try {
           cursor = {
             directory: named.path,
             handle: await opendir(admitted.absolute, { bufferSize: limits.pageSize }),
             identity: admitted,
+            walk,
           };
         } finally {
           openingDirectories--;
@@ -427,7 +605,11 @@ export async function createFilesystem(options: FilesystemOptions) {
         token = randomUUID();
         cursors.set(token, cursor);
       }
-      if (stopped(named.path) || !(await stable(cursor.identity))) {
+      if (
+        stopped(named.path) ||
+        !(await stable(cursor.identity)) ||
+        !(await rulesStable(cursor.walk))
+      ) {
         issues.push(issue(stopped(named.path) ? "interrupted" : "changed", named.path).issue);
         await discard(token!);
         return { entries, excluded, issues };
@@ -435,7 +617,7 @@ export async function createFilesystem(options: FilesystemOptions) {
       for (let scanned = 0; scanned < limits.pageSize; scanned++) {
         const entry = await cursor.handle.read();
         if (!entry) {
-          const unchanged = await stable(cursor.identity);
+          const unchanged = (await stable(cursor.identity)) && (await rulesStable(cursor.walk));
           await discard(token!);
           return unchanged
             ? { entries, excluded, issues }
@@ -446,14 +628,22 @@ export async function createFilesystem(options: FilesystemOptions) {
               };
         }
         const relativePath = named.path ? `${named.path}/${entry.name}` : entry.name;
-        const admitted = await eligibility(relativePath);
+        let admitted: Awaited<ReturnType<typeof admitChild>> | Issue | undefined =
+          stopped(relativePath);
+        if (!admitted) {
+          try {
+            admitted = await admitChild(cursor.walk, entry.name, relativePath);
+          } catch (error) {
+            admitted = issue(errorKind(error), relativePath);
+          }
+        }
         if (admitted.status === "issue") {
           issues.push(admitted.issue);
           if (admitted.issue.kind === "interrupted") {
             await discard(token!);
             return { entries, excluded, issues };
           }
-        } else if (admitted.status === "eligible")
+        } else if (admitted.status === "ok")
           entries.push(
             admitted.stat.isDirectory()
               ? { path: relativePath, kind: "directory" }
@@ -461,7 +651,7 @@ export async function createFilesystem(options: FilesystemOptions) {
           );
         else excluded[admitted.reason] = (excluded[admitted.reason] ?? 0) + 1;
       }
-      if (!(await stable(cursor.identity))) {
+      if (!(await stable(cursor.identity)) || !(await rulesStable(cursor.walk))) {
         await discard(token!);
         return {
           entries: [],
@@ -482,8 +672,9 @@ export async function createFilesystem(options: FilesystemOptions) {
   async function close() {
     closed = true;
     ruleCache.clear();
+    verifiedStates.clear();
     await Promise.all([...cursors.keys()].map(discard));
   }
-  return { root, readSnapshot, lookupFile, listPage, closeCursor: discard, close };
+  return { root, readSnapshot, verify, confirm, lookupFile, listPage, closeCursor: discard, close };
 }
 export type FilesystemReader = Awaited<ReturnType<typeof createFilesystem>>;

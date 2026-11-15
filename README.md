@@ -73,6 +73,10 @@ bun run verify
 `verify` runs type checks, lint, and the test suites. The test suites run in
 Docker. `bun run format:check` checks formatting.
 
+`bun test/perf/io-counts.bench.ts` prints filesystem-operation counts for the answer cache,
+directory listing and source freshness checks on local fixtures. It is not part of `verify`;
+its header says what each counter covers and how to compare with another commit.
+
 ## License
 
 [MIT](LICENSE)

@@ -93,7 +93,32 @@ freshness checks apply before source is uploaded or returned.
 
 Ignore rules are reused within a search only while fresh filesystem identity and
 canonical-path checks still match. Edits, replacement and deletion invalidate
-that reuse. Source snapshots retain their existing read and freshness checks.
+that reuse. A directory listing reads the rules above and at the directory once and
+gives each child only its own checks; a rule file edited, or a repository boundary
+(`.git`) created or removed at or above the directory, while a listing is in progress reports
+the directory as changed.
+
+Every source keeps the content hash recorded when it was first read, and later
+checks compare against that original hash. A check that needs no content (a
+request about to be sent, a final recheck) may skip rereading a file when its
+eligibility still holds and its identity, size, modification time and change time
+match a state already verified against that hash, and the file had not been
+modified within two seconds before that read. Otherwise the file is reread. This
+shortcut is not a guarantee: an edit that preserves every compared field can go
+unseen. The text used in a request or returned to the caller always comes from a full
+read; only the check that it is still current can rely on metadata.
+
+Source checks for independent requests read concurrently, but their verdicts are
+released in the order the evaluator asked for them (once per attempt, and again after
+a rate-limit wait). That is not the order requests were first submitted, and it does
+not fix the order they reach the provider. A check that waited for earlier ones is
+confirmed again in its own turn, so a source that visibly changed in the queue is
+withheld, within the limits of the shortcut above: one eligibility walk per source, plus
+a content read for a file whose metadata cannot vouch for it (modified within the last
+two seconds, changed, or no inode). Those rereads occupy the ordered turn, so they delay
+later verdicts; they are limited to checks that actually waited and to sources that
+cannot be vouched for. A change between the final confirmation and the request leaving
+is not caught before upload; excerpts returned to the caller are checked again.
 
 ## Version improvement
 

@@ -1,9 +1,10 @@
 import { routeProviderFetch } from "./fixtures/provider-route.mjs";
 import { expect } from "bun:test";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { testIfDocker } from "./helpers/docker";
+import { checkFixture, type CheckFixture } from "./helpers/source-checks";
 import { retrieve } from "../packages/core/src/retrieve";
 import { createEvaluator } from "../packages/core/src/evaluator";
 import { createEvaluationCache } from "../packages/core/src/cache";
@@ -427,3 +428,257 @@ testIfDocker("cached navigation revalidates source after cache lookup", async ()
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+// Independent source checks. Every file assessment validates its own source before its request is
+// sent. The harness holds one check, lets the others run, and observes them at the filesystem edge.
+async function withChecks(
+  options: Parameters<typeof checkFixture>[0],
+  body: (fixture: CheckFixture) => Promise<void>,
+) {
+  const fixture = await checkFixture(options);
+  try {
+    await body(fixture);
+  } finally {
+    await fixture.dispose();
+  }
+}
+const others = (fixture: CheckFixture) =>
+  fixture
+    .tagsReached()
+    .filter((tag) => tag !== fixture.holderTag())
+    .sort((a, b) => a - b);
+const at = (log: string[], event: string) => log.indexOf(event);
+const lastAt = (log: string[], event: string) => log.lastIndexOf(event);
+
+testIfDocker("a second source check starts while the first is still reading", async () => {
+  await withChecks({ files: 4, holdAt: "read" }, async (fixture) => {
+    const running = fixture.run();
+    await fixture.reachedCount(2);
+    fixture.release();
+    const result = await running;
+    expect(result.status).toBe("complete");
+    expect(result.files.map((file) => file.path)).toEqual([
+      "f000.ts",
+      "f001.ts",
+      "f002.ts",
+      "f003.ts",
+    ]);
+    expect(result.files.every((file) => file.excerpts.length > 0)).toBe(true);
+    expect(fixture.reached).toBe(4);
+    expect(fixture.dispatched).toHaveLength(4);
+  });
+});
+
+testIfDocker(
+  "verdicts are released in the order checks were invoked, before anything is sent",
+  async () => {
+    await withChecks({ files: 4, holdAt: "read" }, async (fixture) => {
+      const running = fixture.run();
+      await fixture.reachedCount(4);
+      fixture.release();
+      const result = await running;
+      expect(result.status).toBe("complete");
+      const released = fixture.log.filter((event) => event.startsWith("released:"));
+      expect(released).toEqual(["released:1", "released:2", "released:3", "released:4"]);
+      // Every request left only after the first check, which was held, had been released.
+      const firstRequest = fixture.log.findIndex((event) => event.startsWith("dispatch:"));
+      expect(firstRequest).toBeGreaterThan(at(fixture.log, "released:1"));
+      for (const tag of [1, 2, 3, 4]) {
+        const requests = fixture.log.filter((event) => event.startsWith("dispatch:"));
+        expect(requests).toHaveLength(4);
+        expect(at(fixture.log, `invoked:${tag}`)).toBeLessThan(at(fixture.log, `released:${tag}`));
+      }
+    });
+  },
+);
+
+testIfDocker(
+  "sources modified moments ago are reread in the ordered turn of a check that waited",
+  async () => {
+    await withChecks({ files: 4, holdAt: "read" }, async (fixture) => {
+      const running = fixture.run();
+      await fixture.reachedCount(4);
+      for (const tag of others(fixture)) await fixture.idle(tag);
+      fixture.release();
+      const result = await running;
+      expect(result.status).toBe("complete");
+      // Fresh files cannot vouch for their metadata, so each waiting check reads again between the
+      // release of the check before it and its own release, and the checks behind it wait for that read.
+      for (const tag of [2, 3, 4]) {
+        const rereads = fixture.log
+          .map((event, index) => (event === `read:${tag}` ? index : -1))
+          .filter((index) => index > at(fixture.log, `released:${tag - 1}`));
+        expect(rereads.length).toBeGreaterThan(0);
+        for (const index of rereads) expect(index).toBeLessThan(at(fixture.log, `released:${tag}`));
+      }
+    });
+  },
+);
+testIfDocker(
+  "a source that changes while an earlier check is held is not dispatched when released",
+  async () => {
+    await withChecks({ files: 4, holdAt: "read" }, async (fixture) => {
+      const running = fixture.run();
+      await fixture.reachedCount(4);
+      const waiting = others(fixture);
+      for (const tag of waiting) await fixture.idle(tag);
+      // This check already validated its source; the source now changes while it waits its turn.
+      const changed = fixture.pathOf(waiting[0]!)!;
+      await writeFile(changed, "export function replaced() { return 0; }\n");
+      expect(fixture.dispatched).toEqual([]);
+      fixture.release();
+      const result = await running;
+      const name = basename(changed);
+      expect(result.status).toBe("incomplete");
+      expect(result.issues.some((issue) => issue.kind === "changed")).toBe(true);
+      expect(fixture.dispatched).not.toContain(name);
+      expect(fixture.dispatched).toHaveLength(3);
+      const stale = result.files.find((file) => file.path === name)!;
+      expect(stale.sourceOmitted).toBe(true);
+      expect(stale.excerpts).toEqual([]);
+      // The check whose source changed was rejected in its own turn, not before the held check released.
+      expect(at(fixture.log, `rejected:${waiting[0]}`)).toBeGreaterThan(
+        at(fixture.log, "released:1"),
+      );
+    });
+  },
+);
+
+testIfDocker(
+  "a source that changes during an overlapped check is withheld and never dispatched",
+  async () => {
+    await withChecks({ files: 4, holdAt: "read" }, async (fixture) => {
+      fixture.afterRelease((path) => writeFile(path, "export function replaced() { return 0; }\n"));
+      const running = fixture.run();
+      await fixture.reachedCount(2);
+      const heldPath = fixture.pathOf(fixture.holderTag()!)!;
+      fixture.release();
+      const result = await running;
+      expect(result.status).toBe("incomplete");
+      expect(result.issues.some((issue) => issue.kind === "changed")).toBe(true);
+      const held = result.files.find((file) => heldPath.endsWith(file.path))!;
+      expect(held.sourceOmitted).toBe(true);
+      expect(held.excerpts).toEqual([]);
+      for (const file of result.files.filter((file) => file !== held))
+        expect(file.excerpts.length).toBeGreaterThan(0);
+      expect(fixture.dispatched).toHaveLength(3);
+    });
+  },
+);
+
+testIfDocker(
+  "a transient read failure in one overlapped check skips only that file's assessment",
+  async () => {
+    await withChecks({ files: 4, holdAt: "read" }, async (fixture) => {
+      fixture.failHeldCheck();
+      const running = fixture.run();
+      await fixture.reachedCount(2);
+      fixture.release();
+      const result = await running;
+      expect(result.status).toBe("incomplete");
+      expect(result.issues).toContainEqual({ kind: "unreadable", count: 1 });
+      // The failed check sends nothing. Selection reads each file separately, so the file itself
+      // is still returned with its evidence once that read succeeds.
+      expect(fixture.dispatched).toHaveLength(3);
+      expect(result.files).toHaveLength(4);
+      expect(result.files.every((file) => file.excerpts.length > 0)).toBe(true);
+    });
+  },
+);
+
+testIfDocker(
+  "cancelling while checks overlap interrupts the search and sends nothing later",
+  async () => {
+    await withChecks({ files: 4, holdAt: "read" }, async (fixture) => {
+      const running = fixture.run();
+      await fixture.reachedCount(2);
+      fixture.controller.abort();
+      fixture.release();
+      const result = await running;
+      expect(result.status).toBe("interrupted");
+      expect(fixture.dispatchedAfterAbort).toBe(0);
+    });
+  },
+);
+
+testIfDocker(
+  "overlapping source checks never read every file at once",
+  async () => {
+    await withChecks({ files: 70, allCalls: true }, async (fixture) => {
+      const result = await fixture.run();
+      expect(result.files).toHaveLength(70);
+      // Only the number of files is pinned: reads overlap, and fewer than all 70 are in flight together.
+      // The worker pools' own limits are not asserted here.
+      expect(fixture.peakReads).toBeGreaterThan(1);
+      expect(fixture.peakReads).toBeLessThan(70);
+    });
+  },
+  120_000,
+);
+
+// With the clock moved on, the fixture's files count as long settled: a check may vouch for an
+// unchanged file from guarded metadata alone, so these tests observe metadata work, not content reads.
+testIfDocker(
+  "unchanged settled sources are rechecked without rereading their content",
+  async () => {
+    let settledReads = 0;
+    await withChecks({ files: 4, allCalls: true, settled: true }, async (fixture) => {
+      const result = await fixture.run();
+      expect(result.status).toBe("complete");
+      expect(result.files.every((file) => file.excerpts.length > 0)).toBe(true);
+      settledReads = fixture.contentReads();
+    });
+    let recentReads = 0;
+    await withChecks({ files: 4, allCalls: true }, async (fixture) => {
+      await fixture.run();
+      recentReads = fixture.contentReads();
+    });
+    // Files modified moments ago cannot vouch for themselves, so every check rereads them.
+    expect(recentReads).toBeGreaterThan(0);
+    expect(settledReads).toBe(0);
+  },
+);
+
+testIfDocker("a second metadata check starts while the first is still held", async () => {
+  await withChecks({ files: 4, holdAt: "metadata", settled: true }, async (fixture) => {
+    const running = fixture.run();
+    await fixture.reachedCount(2);
+    fixture.release();
+    const result = await running;
+    expect(result.status).toBe("complete");
+    expect(fixture.dispatched).toHaveLength(4);
+    expect(fixture.contentReads()).toBe(0);
+  });
+});
+
+testIfDocker(
+  "a settled source that changes while an earlier check is held is caught at its turn",
+  async () => {
+    await withChecks({ files: 4, holdAt: "metadata", settled: true }, async (fixture) => {
+      const running = fixture.run();
+      await fixture.reachedCount(4);
+      const waiting = others(fixture);
+      for (const tag of waiting) await fixture.idle(tag);
+      expect(fixture.contentReads()).toBe(0);
+      const changed = fixture.pathOf(waiting[0]!)!;
+      await writeFile(changed, "export function replaced() { return 0; }\n");
+      expect(fixture.dispatched).toEqual([]);
+      fixture.release();
+      const result = await running;
+      const name = basename(changed);
+      expect(result.status).toBe("incomplete");
+      expect(result.issues.some((issue) => issue.kind === "changed")).toBe(true);
+      expect(fixture.dispatched).not.toContain(name);
+      expect(fixture.dispatched).toHaveLength(3);
+      // Only the check whose metadata no longer matched fell back to reading content, and that read
+      // took place in its turn: after the held check was released, and before the next verdict was.
+      const [changedTag, ...unchanged] = waiting as [number, ...number[]];
+      expect(fixture.contentReads(changedTag)).toBeGreaterThan(0);
+      for (const tag of unchanged) expect(fixture.contentReads(tag)).toBe(0);
+      expect(at(fixture.log, `read:${changedTag}`)).toBeGreaterThan(at(fixture.log, "released:1"));
+      expect(lastAt(fixture.log, `read:${changedTag}`)).toBeLessThan(
+        at(fixture.log, `released:${changedTag + 1}`),
+      );
+    });
+  },
+);

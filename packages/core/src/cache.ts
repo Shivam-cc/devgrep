@@ -27,6 +27,11 @@ export type CacheOptions = {
 const schema = 1;
 const entryName = /^[a-f0-9]{64}\.json$/;
 const pendingName = /^\.pending-[a-f0-9-]+$/;
+/** Successfully written bytes that trigger a maintenance pass. The cap is soft; see `headroom`. */
+const maintenanceBytes = 1024 * 1024;
+const createdAtPrefix = new RegExp(
+  `^\\{"schema":${schema},"createdAt":(-?\\d+(?:\\.\\d+)?(?:e[+-]?\\d+)?)[,}]`,
+);
 
 function validAnswers(value: unknown): value is CacheAnswers {
   return (
@@ -155,9 +160,94 @@ export function createEvaluationCache(options: CacheOptions) {
       if (!missing(error)) throw error;
     }
   }
-  async function trim() {
+  // The entry's creation time sits at the start of every payload, so expiry needs no full read.
+  async function createdAt(path: string): Promise<number | undefined | "vanished"> {
+    let handle;
+    try {
+      handle = await open(
+        path,
+        constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+      );
+      const buffer = Buffer.alloc(128);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      const match = createdAtPrefix.exec(buffer.toString("latin1", 0, bytesRead));
+      return match ? Number(match[1]) : undefined;
+    } catch (error) {
+      if (missing(error)) return "vanished";
+      throw error;
+    } finally {
+      await handle?.close().catch(() => warn("cache_unavailable"));
+    }
+  }
+  // The byte cap is a soft limit enforced by amortized passes, not a hard ceiling:
+  //  - A pass evicts to `maxBytes - headroom`; the next one starts when this instance's estimate of the
+  //    cache size passes `maxBytes`, so one pass serves about `headroom` bytes of growth. With a single
+  //    writer that completes each save before the next, the cache is under `maxBytes` whenever a save
+  //    returns; it is briefly over while the save that crosses the cap runs its pass.
+  //  - The save that starts a pass waits for it; other writers are not held. Saves finishing while a
+  //    pass runs, saves in flight, and other processes can all add bytes the estimate does not yet
+  //    include; a pass reconciles the estimate with the disk.
+  //  - A pass also runs after about `maintenanceBytes` of successfully written bytes, replacements
+  //    included. Expiry cleanup is best effort and only a pass does it, started only by a save: a
+  //    long-lived instance can keep an expired entry until about that much more has been written, and an
+  //    instance that never saves reclaims nothing. A new instance reclaims on its first successful save,
+  //    if that pass succeeds. Size is tracked separately (`since.bytes`), so replacing an entry never
+  //    counts as growth.
+  // The estimate is per instance and approximate. Bounded known errors: a save racing a pass can be
+  // counted or missed once by up to its own size, and saves from other processes appear only at the next pass.
+  const headroom = Math.min(maintenanceBytes, Math.floor(maxBytes / 8));
+  let retained: number | undefined;
+  let since = { bytes: 0, written: 0 };
+  let pass: Promise<void> | undefined;
+  let generation = 0;
+  // While a pass runs: entries this instance published since it began, so the pass counts each once.
+  let published: Map<string, { size: number; net: number }> | undefined;
+  const publishing = new Map<string, Promise<void>>();
+  /** Saves of one key run one at a time so each sees the size the previous one left; other keys stay concurrent. */
+  async function exclusive<T>(name: string, work: () => Promise<T>): Promise<T> {
+    const previous = publishing.get(name);
+    let release!: () => void;
+    const turn = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    publishing.set(name, turn);
+    await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+      if (publishing.get(name) === turn) publishing.delete(name);
+    }
+  }
+  function account(name: string, bytes: number, net: number) {
+    since.bytes += net;
+    // Housekeeping is paced by successful writes, replacements included; size is tracked by `net`.
+    since.written += bytes;
+    const prior = published?.get(name);
+    published?.set(name, { size: bytes, net: (prior?.net ?? 0) + net });
+  }
+  async function existingSize(path: string) {
+    try {
+      const info = await lstat(path);
+      return info.isFile() ? info.size : 0;
+    } catch {
+      return 0;
+    }
+  }
+  /** One streaming pass: reclaim expired entries, then keep entries in scan order up to the byte budget. Returns bytes kept. */
+  async function sweep(started: number) {
     // Streaming retention bounds memory even with many tiny entries. Eviction is deliberately not LRU.
+    const budget = maxBytes - headroom;
     let retainedBytes = 0;
+    // An entry this instance published during the pass is already in `since`; the pass counts it, so
+    // take it out of `since` and use the size that was published rather than the one measured earlier.
+    const taken = (name: string) => {
+      const entry = started === generation ? published?.get(name) : undefined;
+      if (!entry) return undefined;
+      published!.delete(name);
+      since.bytes -= entry.net;
+      return entry;
+    };
     const scan = await opendir(entries);
     for await (const entry of scan) {
       if (!entryName.test(entry.name) && !pendingName.test(entry.name)) continue;
@@ -170,12 +260,56 @@ export function createEvaluationCache(options: CacheOptions) {
           if (Date.now() - info.mtimeMs > 60 * 60 * 1000) await remove(path);
           continue;
         }
-        if (retainedBytes + info.size > maxBytes) await remove(path);
-        else retainedBytes += info.size;
+        const created = await createdAt(path);
+        const publishedEntry = taken(entry.name);
+        if (created === "vanished") continue;
+        const size = publishedEntry?.size ?? info.size;
+        const expired = created !== undefined && now() - created >= ttlMs;
+        if (expired || retainedBytes + size > budget) {
+          try {
+            await remove(path);
+            continue;
+          } catch {
+            warn("cache_unavailable");
+          }
+        }
+        retainedBytes += size;
       } catch (error) {
+        taken(entry.name);
         if (!missing(error)) warn("cache_unavailable");
       }
     }
+    return retainedBytes;
+  }
+  function maintain() {
+    const started = generation;
+    const prior = since;
+    since = { bytes: 0, written: 0 };
+    published = new Map();
+    pass = sweep(started)
+      .then(
+        (kept) => {
+          if (started === generation) retained = kept;
+        },
+        (error) => {
+          // Nothing was reconciled; keep what was written so the next put tries again.
+          if (started === generation)
+            since = { bytes: prior.bytes + since.bytes, written: prior.written + since.written };
+          throw error;
+        },
+      )
+      .finally(() => {
+        pass = undefined;
+        published = undefined;
+      });
+    return pass;
+  }
+  function maintenanceDue() {
+    return (
+      retained === undefined ||
+      since.written >= maintenanceBytes ||
+      retained + since.bytes > maxBytes
+    );
   }
   async function cleanupDetached() {
     const scan = await opendir(directory);
@@ -202,7 +336,8 @@ export function createEvaluationCache(options: CacheOptions) {
         warn("cache_limit");
         return;
       }
-      const destination = join(entries, `${key(input)}.json`);
+      const name = `${key(input)}.json`;
+      const destination = join(entries, name);
       await prepare(true);
       await cleanupDetached();
       temporary = join(entries, `.pending-${randomUUID()}`);
@@ -214,9 +349,15 @@ export function createEvaluationCache(options: CacheOptions) {
       await handle.writeFile(payload);
       await handle.close();
       handle = undefined;
-      await rename(temporary, destination);
-      temporary = undefined;
-      await trim();
+      const bytes = Buffer.byteLength(payload);
+      const staged = temporary;
+      await exclusive(name, async () => {
+        const replaced = await existingSize(destination);
+        await rename(staged, destination);
+        temporary = undefined;
+        account(name, bytes, bytes - replaced);
+      });
+      if (!pass && maintenanceDue()) await maintain();
     } catch {
       warn("cache_unavailable");
     } finally {
@@ -235,6 +376,9 @@ export function createEvaluationCache(options: CacheOptions) {
     }
   }
   async function clear(): Promise<void> {
+    generation++;
+    retained = undefined;
+    since = { bytes: 0, written: 0 };
     // Detach the current generation atomically. Later writers create a new one; no global lock or pause.
     const detached = join(directory, `.cleared-${randomUUID()}`);
     try {

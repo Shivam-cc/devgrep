@@ -154,6 +154,25 @@ background cleanup service. With many entries, repeating that scan for many new
 answers adds overhead; an indexed eviction design would trade that work for
 another stateful component to maintain.
 
+**Update:** the scan no longer follows every save. Each cache instance scans on its first
+save, then again after about 1 MiB of successfully written bytes (replacements included)
+or when its in-memory size estimate passes the cap. A scan evicts down to the cap minus
+min(1 MiB, cap / 8), so the next one is about that much growth away, and it also deletes
+expired entries. The cap is therefore soft. One writer that finishes each save before the
+next finds the cache under the cap whenever a save returns, though it is briefly over
+while the save that crosses the cap runs its scan; saves that finish while a scan runs,
+saves in flight and other processes can add bytes the estimate lacks until the next scan
+reconciles it. The save that starts a scan waits for it; other writers are not held.
+
+Expiry cleanup is best effort. Only a scan reclaims expired entries and only a save starts
+one, so an instance that saves nothing reclaims nothing, and a long-lived instance can keep
+an expired entry until about 1 MiB more has been written. A new instance reclaims on its
+first successful save, provided that scan succeeds (a failed scan is retried by the next
+save). An entry whose creation time cannot be read, or lies in the future, is not treated
+as expired, and a scan that deletes an expired entry can remove a newer version saved under
+the same key at that moment, which costs one cache miss. A read treats an expired or
+future-dated entry as a miss whether or not a scan has removed it.
+
 **Gap:** the cache size bound was fixed but its maintenance mechanism was open.
 **Reach:** storage is best effort, and large-cache write throughput is limited by
 repeated scans. This mechanism makes no throughput claim. **Verdict:** sound as a

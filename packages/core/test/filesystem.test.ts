@@ -1,6 +1,18 @@
-import { posix, testIfDocker as test } from "../../../test/helpers/docker";
+import { posix, testIfDocker as test, testIfDockerPosix } from "../../../test/helpers/docker";
 import { afterEach, expect, spyOn } from "bun:test";
-import { mkdtemp, mkdir, writeFile, rm, symlink, chmod, open, utimes } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  writeFile,
+  rm,
+  rename,
+  symlink,
+  chmod,
+  open,
+  utimes,
+  readdir,
+} from "node:fs/promises";
+import * as fsp from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFilesystem } from "../src/filesystem";
@@ -464,4 +476,526 @@ test("valid UTF-8 control-byte binary and invalid UTF-8 remain excluded under ev
   } finally {
     await reader.close();
   }
+});
+
+// --- Fingerprint reuse -----------------------------------------------------------------------
+// verify() compares a file with the content hash discovery recorded. It may skip rereading the
+// content only when guarded metadata matches a state it already verified and that state had settled.
+/** Counts content reads of the fixture's .ts files; reads of ignore files do not count. */
+async function countedReads<T>(work: () => Promise<T>) {
+  const probe = await open(__filename);
+  const prototype = Object.getPrototypeOf(probe);
+  const originalRead = prototype.read;
+  await probe.close();
+  const realOpen = fsp.open as unknown as (...args: unknown[]) => Promise<object>;
+  const paths = new WeakMap<object, string>();
+  let reads = 0;
+  const opened = spyOn(fsp, "open").mockImplementation((async (path: never, ...rest: never[]) => {
+    const handle = await realOpen(path, ...rest);
+    paths.set(handle, String(path));
+    return handle;
+  }) as never);
+  const spy = spyOn(prototype, "read").mockImplementation(async function (
+    this: object,
+    ...args: unknown[]
+  ) {
+    if (paths.get(this)?.endsWith(".ts")) reads++;
+    return originalRead.apply(this, args);
+  });
+  try {
+    const value = await work();
+    return { value, reads };
+  } finally {
+    spy.mockRestore();
+    opened.mockRestore();
+  }
+} /** A clock an hour ahead: files written by the test count as long settled, so their metadata can be trusted. */
+function settledClock() {
+  const real = Date.now.bind(Date);
+  return spyOn(Date, "now").mockImplementation(() => real() + 3_600_000);
+}
+async function verified(root: string, path = "a.ts") {
+  const reader = await createFilesystem({ root });
+  const result = await reader.readSnapshot(path);
+  if (result.status !== "ok") throw new Error("fixture file must be readable");
+  return { reader, hash: result.snapshot.contentHash };
+}
+
+test("a settled file whose guarded metadata is unchanged is verified without rereading it", async () => {
+  const root = await fixture({ "a.ts": "export const a = 1;\n" });
+  const clock = settledClock();
+  const { reader, hash } = await verified(root);
+  try {
+    const { value, reads } = await countedReads(() => reader.verify("a.ts", hash));
+    expect(reads).toBe(0);
+    expect(value).toMatchObject({ status: "fresh", reread: false });
+    // Reusing a verification does not make it permanent: the next change is still seen.
+    await writeFile(join(root, "a.ts"), "export const a = 2;\n");
+    expect(await reader.verify("a.ts", hash)).toMatchObject({ status: "stale" });
+  } finally {
+    clock.mockRestore();
+    await reader.close();
+  }
+});
+
+test("a file modified moments before it was read cannot vouch for its metadata", async () => {
+  const root = await fixture({ "a.ts": "export const a = 1;\n" });
+  const { reader, hash } = await verified(root);
+  try {
+    const { value, reads } = await countedReads(() => reader.verify("a.ts", hash));
+    expect(reads).toBeGreaterThan(0);
+    expect(value).toMatchObject({ status: "fresh", reread: true });
+  } finally {
+    await reader.close();
+  }
+});
+
+test("edits are detected whether or not the size or modification time changes", async () => {
+  const root = await fixture({ "a.ts": "export const a = 1;\n" });
+  const clock = settledClock();
+  const stamp = new Date("2020-01-01T00:00:00Z");
+  await utimes(join(root, "a.ts"), stamp, stamp);
+  const { reader, hash } = await verified(root);
+  try {
+    // Same size and the modification time put back exactly: only the change time gives it away.
+    await writeFile(join(root, "a.ts"), "export const a = 2;\n");
+    await utimes(join(root, "a.ts"), stamp, stamp);
+    expect(await reader.verify("a.ts", hash)).toMatchObject({ status: "stale" });
+    await writeFile(join(root, "a.ts"), "export const a = 22;\n");
+    expect(await reader.verify("a.ts", hash)).toMatchObject({ status: "stale" });
+  } finally {
+    clock.mockRestore();
+    await reader.close();
+  }
+});
+test("metadata that changes while the content does not costs one reread, then is trusted again", async () => {
+  const root = await fixture({ "a.ts": "export const a = 1;\n" });
+  const clock = settledClock();
+  const { reader, hash } = await verified(root);
+  try {
+    const later = new Date(Date.now() - 10_000);
+    await utimes(join(root, "a.ts"), later, later);
+    const first = await countedReads(() => reader.verify("a.ts", hash));
+    expect(first.value).toMatchObject({ status: "fresh", reread: true });
+    expect(first.reads).toBeGreaterThan(0);
+    const second = await countedReads(() => reader.verify("a.ts", hash));
+    expect(second.value).toMatchObject({ status: "fresh", reread: false });
+    expect(second.reads).toBe(0);
+  } finally {
+    clock.mockRestore();
+    await reader.close();
+  }
+});
+
+test("deletion and atomic replacement are caught, and replacement with identical bytes is reread", async () => {
+  const root = await fixture({ "a.ts": "export const a = 1;\n" });
+  const clock = settledClock();
+  const { reader, hash } = await verified(root);
+  try {
+    await writeFile(join(root, "next.tmp"), "export const a = 1;\n");
+    await rename(join(root, "next.tmp"), join(root, "a.ts"));
+    const same = await countedReads(() => reader.verify("a.ts", hash));
+    expect(same.value).toMatchObject({ status: "fresh", reread: true });
+    expect(same.reads).toBeGreaterThan(0);
+    await writeFile(join(root, "next.tmp"), "export const a = 9;\n");
+    await rename(join(root, "next.tmp"), join(root, "a.ts"));
+    expect(await reader.verify("a.ts", hash)).toMatchObject({ status: "stale" });
+    await rm(join(root, "a.ts"));
+    expect(await reader.verify("a.ts", hash)).toMatchObject({
+      status: "issue",
+      issue: { kind: "changed" },
+    });
+  } finally {
+    clock.mockRestore();
+    await reader.close();
+  }
+});
+
+testIfDockerPosix("a verified file replaced by a symlink is excluded, never reused", async () => {
+  const root = await fixture({
+    "a.ts": "export const a = 1;\n",
+    "other.ts": "export const a = 1;\n",
+  });
+  const clock = settledClock();
+  const { reader, hash } = await verified(root);
+  try {
+    await rm(join(root, "a.ts"));
+    await symlink(join(root, "other.ts"), join(root, "a.ts"));
+    expect(await reader.verify("a.ts", hash)).toMatchObject({
+      status: "excluded",
+      reason: "symlink",
+    });
+  } finally {
+    clock.mockRestore();
+    await reader.close();
+  }
+});
+
+test("eligibility is checked on every verification, so a new ignore rule or secret name wins over reuse", async () => {
+  const root = await fixture({ "a.ts": "export const a = 1;\n" });
+  const clock = settledClock();
+  const { reader, hash } = await verified(root);
+  try {
+    await writeFile(join(root, ".ignore"), "a.ts\n");
+    const { value, reads } = await countedReads(() => reader.verify("a.ts", hash));
+    expect(value).toMatchObject({ status: "excluded", reason: "ignored" });
+    expect(reads).toBe(0);
+  } finally {
+    clock.mockRestore();
+    await reader.close();
+  }
+});
+
+test("the recorded fingerprint stays the standard: changed content is never adopted as fresh", async () => {
+  const root = await fixture({ "a.ts": "export const a = 1;\n" });
+  const clock = settledClock();
+  const { reader, hash } = await verified(root);
+  try {
+    await writeFile(join(root, "a.ts"), "export const a = 2;\n");
+    expect(await reader.verify("a.ts", hash)).toMatchObject({ status: "stale" });
+    // The reader has now seen and verified the new bytes, yet the original hash still does not match.
+    expect(await reader.verify("a.ts", hash)).toMatchObject({ status: "stale" });
+    await writeFile(join(root, "a.ts"), "export const a = 1;\n");
+    expect(await reader.verify("a.ts", hash)).toMatchObject({ status: "fresh" });
+  } finally {
+    clock.mockRestore();
+    await reader.close();
+  }
+});
+
+test("a file system that reports no inode is never trusted for reuse", async () => {
+  const root = await fixture({ "a.ts": "export const a = 1;\n" });
+  const clock = settledClock();
+  const probe = await open(join(root, "a.ts"));
+  const prototype = Object.getPrototypeOf(probe);
+  const originalStat = prototype.stat;
+  await probe.close();
+  const realLstat = fsp.lstat as (...args: unknown[]) => Promise<object>;
+  const withoutInode = (stat: object) =>
+    Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { ino: 0n });
+  // Every stat reports inode 0, the way a file system without file ids would.
+  const lstat = spyOn(fsp, "lstat").mockImplementation((async (path: never, ...rest: never[]) =>
+    withoutInode(await realLstat(path, ...rest))) as never);
+  const stat = spyOn(prototype, "stat").mockImplementation(async function (
+    this: unknown,
+    ...args: unknown[]
+  ) {
+    return withoutInode(await originalStat.apply(this, args));
+  });
+  try {
+    const { reader, hash } = await verified(root);
+    try {
+      const { value, reads } = await countedReads(() => reader.verify("a.ts", hash));
+      expect(value).toMatchObject({ status: "fresh", reread: true });
+      expect(reads).toBeGreaterThan(0);
+    } finally {
+      await reader.close();
+    }
+  } finally {
+    stat.mockRestore();
+    lstat.mockRestore();
+    clock.mockRestore();
+  }
+});
+test("a change between the OS reads of a verification is reported, not trusted", async () => {
+  const root = await fixture({ "a.ts": "original bytes" });
+  const { reader, hash } = await verified(root);
+  const probe = await open(join(root, "a.ts"));
+  const prototype = Object.getPrototypeOf(probe);
+  const originalRead = prototype.read;
+  await probe.close();
+  let injected = false;
+  const read = spyOn(prototype, "read").mockImplementation(async function (
+    this: unknown,
+    ...args: unknown[]
+  ) {
+    const result = await originalRead.apply(this, args);
+    if (!injected) {
+      injected = true;
+      await writeFile(join(root, "a.ts"), "modified bytes");
+    }
+    return result;
+  });
+  try {
+    expect(await reader.verify("a.ts", hash)).toMatchObject({
+      status: "issue",
+      issue: { kind: "changed" },
+    });
+  } finally {
+    read.mockRestore();
+    await reader.close();
+  }
+});
+
+test("confirm vouches for a verified state only while guarded metadata still matches", async () => {
+  const root = await fixture({ "a.ts": "export const a = 1;\n" });
+  const clock = settledClock();
+  const { reader, hash } = await verified(root);
+  try {
+    const result = await reader.verify("a.ts", hash);
+    if (result.status !== "fresh") throw new Error("expected a fresh file");
+    const { value, reads } = await countedReads(() => reader.confirm("a.ts", result.state));
+    expect(value).toEqual({ status: "confirmed" });
+    expect(reads).toBe(0);
+    await writeFile(join(root, "a.ts"), "export const a = 2;\n");
+    expect(await reader.confirm("a.ts", result.state)).toEqual({ status: "unconfirmed" });
+  } finally {
+    clock.mockRestore();
+    await reader.close();
+  }
+});
+
+test("a state read too soon after a modification is never confirmed from metadata", async () => {
+  const root = await fixture({ "a.ts": "export const a = 1;\n" });
+  const { reader, hash } = await verified(root);
+  try {
+    const result = await reader.verify("a.ts", hash);
+    if (result.status !== "fresh") throw new Error("expected a fresh file");
+    expect(await reader.confirm("a.ts", result.state)).toEqual({ status: "unconfirmed" });
+  } finally {
+    await reader.close();
+  }
+});
+
+// --- Directory listing eligibility -----------------------------------------------------------
+// A listing walks a directory once. Rules and ancestors are established when the directory is opened;
+// each child then gets only its own checks. Results must equal what each child would get on its own.
+async function lstatCalls<T>(work: () => Promise<T>) {
+  const realLstat = fsp.lstat as (...args: unknown[]) => Promise<unknown>;
+  let calls = 0;
+  const spy = spyOn(fsp, "lstat").mockImplementation((async (path: never, ...rest: never[]) => {
+    calls++;
+    return realLstat(path, ...rest);
+  }) as never);
+  try {
+    return { value: await work(), calls };
+  } finally {
+    spy.mockRestore();
+  }
+}
+async function listAll(reader: Awaited<ReturnType<typeof createFilesystem>>, path: string) {
+  const entries: string[] = [];
+  const excluded: Record<string, number> = {};
+  const issues: Array<{ kind: string; path: string }> = [];
+  let cursor: string | undefined;
+  do {
+    const page = await reader.listPage(path, cursor);
+    cursor = page.nextCursor;
+    entries.push(...page.entries.map((entry) => entry.path));
+    for (const [reason, count] of Object.entries(page.excluded))
+      excluded[reason] = (excluded[reason] ?? 0) + count;
+    issues.push(...page.issues);
+  } while (cursor);
+  return { entries, excluded, issues };
+}
+
+test("listing a wide nested directory costs about one stat per entry", async () => {
+  const files: Record<string, string> = {
+    ".gitignore": "*.log\n",
+    "a/.gitignore": "*.tmp\n",
+    "a/b/.ignore": "scratch\n",
+    "a/b/c/.gitignore": "*.bak\n",
+  };
+  for (let index = 0; index < 200; index++) files[`a/b/c/f${index}.ts`] = "x\n";
+  const root = await fixture(files);
+  const reader = await createFilesystem({ root });
+  try {
+    const { value, calls } = await lstatCalls(() => listAll(reader, "a/b/c"));
+    expect(value.entries).toHaveLength(200);
+    expect(value.issues).toEqual([]);
+    // One stat for each child plus the fixed cost of opening the directory and checking each page;
+    // the same listing used to cost about twenty stats per child.
+    expect(calls).toBeLessThan(200 * 1.5);
+  } finally {
+    await reader.close();
+  }
+});
+
+test("a listing gives every child the eligibility it would get on its own", async () => {
+  const root = await fixture({
+    ".gitignore": "*.log\n!keep.log\nblocked/\n",
+    ".ignore": "searchonly.txt\n",
+    "src/.gitignore": "*.gen.ts\n!wanted.gen.ts\n",
+    "src/code.ts": "c",
+    "src/make.gen.ts": "ignored by this directory",
+    "src/wanted.gen.ts": "unignored by this directory",
+    "src/debug.log": "ignored by the root",
+    "src/keep.log": "unignored by the root",
+    "src/.hidden.ts": "hidden",
+    "src/credentials.json": "sensitive name",
+    "src/searchonly.txt": "ignored by the root search rules",
+    "src/node_modules/pkg.js": "dependency",
+    "src/blocked/inside.ts": "excluded parent",
+    "src/skipped.ts": "excluded by policy",
+    "src/nested/.git": "gitdir: elsewhere",
+    "src/nested/a.log": "a repository resets git rules",
+    "src/nested/searchonly.txt": "search rules stay",
+    "src/nested/b.ts": "b",
+  });
+  const reader = await createFilesystem({ root, policy: { exclude: ["src/skipped.ts"] } });
+  try {
+    for (const directory of ["src", "src/nested"]) {
+      const listing = await listAll(reader, directory);
+      const names = (await readdir(join(root, directory))).filter((name) => name !== ".git");
+      const reasons: Record<string, number> = {};
+      const listedFiles: string[] = [];
+      for (const name of names) {
+        const path = `${directory}/${name}`;
+        const alone = await reader.lookupFile(path);
+        if (alone.status === "file") listedFiles.push(path);
+        else if (alone.status === "excluded" && alone.reason !== "not_file")
+          reasons[alone.reason] = (reasons[alone.reason] ?? 0) + 1;
+      }
+      expect(listing.entries.filter((path) => !path.endsWith("pkg.js")).sort()).toEqual(
+        [...listedFiles, ...listing.entries.filter((path) => !listedFiles.includes(path))].sort(),
+      );
+      for (const path of listedFiles) expect(listing.entries).toContain(path);
+      expect(listing.issues).toEqual([]);
+      // Directories are only listed or excluded, never stat-less: compare the per-reason counts of files.
+      for (const [reason, count] of Object.entries(reasons))
+        expect(listing.excluded[reason] ?? 0).toBeGreaterThanOrEqual(count);
+    }
+    const src = await listAll(reader, "src");
+    expect(src.entries.sort()).toEqual(
+      ["src/code.ts", "src/keep.log", "src/nested", "src/wanted.gen.ts"].sort(),
+    );
+    expect(src.excluded).toEqual({
+      ignored: 4,
+      hidden: 2,
+      sensitive_name: 1,
+      dependency: 1,
+      exclude_pattern: 1,
+    });
+    const nested = await listAll(reader, "src/nested");
+    // A nested repository resets the parents' git rules, but not their search rules.
+    expect(nested.entries.sort()).toEqual(["src/nested/a.log", "src/nested/b.ts"]);
+    expect(nested.excluded).toEqual({ ignored: 1, protected: 1 });
+  } finally {
+    await reader.close();
+  }
+});
+
+testIfDockerPosix("a listing excludes symlinked children without following them", async () => {
+  const root = await fixture({ "dir/real.ts": "r", "outside.ts": "o" });
+  await symlink(join(root, "outside.ts"), join(root, "dir", "link.ts"));
+  await symlink(join(root, "dir"), join(root, "dir", "loop"));
+  const reader = await createFilesystem({ root });
+  try {
+    const listing = await listAll(reader, "dir");
+    expect(listing.entries).toEqual(["dir/real.ts"]);
+    expect(listing.excluded).toEqual({ symlink: 2 });
+  } finally {
+    await reader.close();
+  }
+});
+
+test("a rule file edited between pages is reported as a change instead of applied to half a listing", async () => {
+  const root = await fixture({
+    ".ignore": "c.ts\n",
+    "a.ts": "a",
+    "b.ts": "b",
+    "c.ts": "c",
+    "d.ts": "d",
+  });
+  const reader = await createFilesystem({ root, limits: { pageSize: 2 } });
+  try {
+    const first = await reader.listPage(".");
+    expect(first.nextCursor).toBeDefined();
+    await writeFile(join(root, ".ignore"), "d.ts\n");
+    const second = await reader.listPage(".", first.nextCursor);
+    expect(second.entries).toEqual([]);
+    expect(second.issues).toEqual([{ kind: "changed", path: "" }]);
+    // The next listing starts from the rules as they are now.
+    const fresh = await listAll(reader, ".");
+    expect(fresh.entries.sort()).toEqual(["a.ts", "b.ts", "c.ts"]);
+  } finally {
+    await reader.close();
+  }
+});
+
+// --- Repository boundaries during a listing --------------------------------------------------
+// A `.git` in a directory resets the Git ignore rules inherited from above it. A listing reads that
+// decision once per directory it inherits from, so a boundary that appears, disappears or stops being
+// recognized between pages must invalidate the listing rather than mix two rule contexts.
+const boundaryFiles = {
+  ".gitignore": "*.log\n",
+  ".ignore": "search-only.txt\n",
+  "a/b/x.log": "ignored by the git rule above the boundary",
+  "a/b/keep.ts": "k",
+  "a/b/more.ts": "m",
+  "a/b/search-only.txt": "ignored by the search rules, which a boundary does not reset",
+  "a/b/credentials.json": "sensitive name",
+};
+async function boundaryListing(root: string, change: () => Promise<void>, directory = "a/b") {
+  const reader = await createFilesystem({ root, limits: { pageSize: 2 } });
+  try {
+    const first = await reader.listPage(directory);
+    expect(first.nextCursor).toBeDefined();
+    await change();
+    const second = await reader.listPage(directory, first.nextCursor);
+    const fresh = await listAll(reader, directory);
+    return { second, fresh };
+  } finally {
+    await reader.close();
+  }
+}
+const changedListing = { entries: [], issues: [{ kind: "changed", path: "a/b" }] };
+
+test("a repository boundary created above a listed directory between pages invalidates the listing", async () => {
+  const root = await fixture(boundaryFiles);
+  const { second, fresh } = await boundaryListing(root, () =>
+    writeFile(join(root, "a", ".git"), "gitdir: elsewhere"),
+  );
+  expect(second).toMatchObject(changedListing);
+  // The next listing sees the boundary: the git rule is reset, the search rule and name policy are not.
+  expect(fresh.entries.sort()).toEqual(["a/b/keep.ts", "a/b/more.ts", "a/b/x.log"]);
+  expect(fresh.excluded).toEqual({ ignored: 1, sensitive_name: 1 });
+  expect(fresh.issues).toEqual([]);
+});
+
+test("a repository boundary removed above a listed directory between pages invalidates the listing", async () => {
+  const root = await fixture({ ...boundaryFiles, "a/.git": "gitdir: elsewhere" });
+  const before = await createFilesystem({ root });
+  const listed = await listAll(before, "a/b");
+  await before.close();
+  expect(listed.entries).toContain("a/b/x.log");
+  const { second, fresh } = await boundaryListing(root, () => rm(join(root, "a", ".git")));
+  expect(second).toMatchObject(changedListing);
+  expect(fresh.entries.sort()).toEqual(["a/b/keep.ts", "a/b/more.ts"]);
+  expect(fresh.excluded).toEqual({ ignored: 2, sensitive_name: 1 });
+});
+
+testIfDockerPosix(
+  "a boundary that stops being recognized between pages invalidates the listing",
+  async () => {
+    const root = await fixture({ ...boundaryFiles, "a/.git": "gitdir: elsewhere", target: "t" });
+    const { second, fresh } = await boundaryListing(root, async () => {
+      // A symlink named .git is not a repository boundary, so the git rule above applies again.
+      await rm(join(root, "a", ".git"));
+      await symlink(join(root, "target"), join(root, "a", ".git"));
+    });
+    expect(second).toMatchObject(changedListing);
+    expect(fresh.entries.sort()).toEqual(["a/b/keep.ts", "a/b/more.ts"]);
+  },
+);
+
+test("a boundary that stays a boundary, or whose contents change, does not invalidate the listing", async () => {
+  const root = await fixture({ ...boundaryFiles, "a/.git/HEAD": "ref: refs/heads/main" });
+  const { second } = await boundaryListing(root, async () => {
+    await writeFile(join(root, "a", ".git", "HEAD"), "ref: refs/heads/other");
+    await writeFile(join(root, "a", ".git", "index"), "new file inside the repository");
+  });
+  expect(second.issues).toEqual([]);
+  expect(
+    second.entries.length + Object.values(second.excluded).reduce((sum, n) => sum + n, 0),
+  ).toBeGreaterThan(0);
+});
+
+test("a boundary created inside the listed directory between pages invalidates the listing", async () => {
+  const root = await fixture(boundaryFiles);
+  const { second, fresh } = await boundaryListing(root, () =>
+    writeFile(join(root, "a", "b", ".git"), "gitdir: elsewhere"),
+  );
+  expect(second).toMatchObject(changedListing);
+  expect(fresh.entries.sort()).toEqual(["a/b/keep.ts", "a/b/more.ts", "a/b/x.log"]);
 });
